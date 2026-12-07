@@ -22,7 +22,6 @@ services:
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: nessie
     volumes:
       - postgres-data:/var/lib/postgresql/data
       - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
@@ -32,32 +31,60 @@ services:
       timeout: 5s
       retries: 10
 
-  nessie:
-    image: ghcr.io/projectnessie/nessie:0.103.6
-    hostname: nessie
-    depends_on:
-      postgres:
-        condition: service_healthy
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.54
+    hostname: seaweedfs
+    command: server -dir=/data -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json
     ports:
-      - "19120:19120"
-    environment:
-      - nessie.version.store.type=JDBC
-      - nessie.version.store.persist.jdbc.datasource=postgresql
-      - quarkus.datasource.postgresql.jdbc.url=jdbc:postgresql://postgres:5432/nessie
-      - quarkus.datasource.postgresql.username=postgres
-      - quarkus.datasource.postgresql.password=postgres
+      - "8333:8333"
+      - "9333:9333"
+    volumes:
+      - seaweedfs-data:/data
+      - ./docker/seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro
     healthcheck:
-      test:
-        [
-          "CMD",
-          "bash",
-          "-c",
-          "exec 3<>/dev/tcp/localhost/9000 && echo -e 'GET /q/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 && cat <&3 | grep -q '200 OK'",
-        ]
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8333/healthz"]
       interval: 5s
       timeout: 5s
-      retries: 15
-      start_period: 15s
+      retries: 20
+      start_period: 10s
+
+  seaweedfs-init:
+    image: chrislusf/seaweedfs:4.54
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        echo 's3.bucket.list' | weed shell -master=seaweedfs:9333 | awk '$$1 == "warehouse" { found = 1 } END { exit !found }'
+        || echo 's3.bucket.create -name warehouse' | weed shell -master=seaweedfs:9333
+
+  iceberg-rest:
+    image: apache/iceberg-rest-fixture:1.10.1
+    hostname: iceberg-rest
+    depends_on:
+      seaweedfs-init:
+        condition: service_completed_successfully
+    ports:
+      - "8181:8181"
+    environment:
+      - CATALOG_URI=jdbc:sqlite:/home/iceberg/iceberg_catalog.db
+      - CATALOG_JDBC_SCHEMA__VERSION=V1
+      - CATALOG_WAREHOUSE=s3://warehouse/
+      - CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO
+      - CATALOG_S3_ENDPOINT=http://seaweedfs:8333
+      - CATALOG_S3_PATH__STYLE__ACCESS=true
+      - CATALOG_S3_ACCESS__KEY__ID=admin
+      - CATALOG_S3_SECRET__ACCESS__KEY=password
+      - CATALOG_CLIENT_REGION=us-east-1
+    volumes:
+      - iceberg-rest-data:/home/iceberg
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8181/v1/config"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
 
   spark-connect:
     build:
@@ -71,7 +98,9 @@ services:
     depends_on:
       spark-master:
         condition: service_started
-      nessie:
+      postgres:
+        condition: service_healthy
+      iceberg-rest:
         condition: service_healthy
     volumes:
       - ./data:/warehouse:rw
@@ -85,12 +114,23 @@ services:
         --conf spark.eventLog.enabled=true
         --conf spark.eventLog.dir=file:///opt/spark-events
         --conf spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
-        --conf spark.sql.catalog.nessie=org.apache.iceberg.spark.SparkCatalog
-        --conf spark.sql.catalog.nessie.type=nessie
-        --conf spark.sql.catalog.nessie.uri=http://nessie:19120/api/v2
-        --conf spark.sql.catalog.nessie.ref=main
-        --conf spark.sql.catalog.nessie.warehouse=file:///warehouse
-        --conf spark.sql.defaultCatalog=nessie
+        --conf spark.sql.catalog.iceberg=org.apache.iceberg.spark.SparkCatalog
+        --conf spark.sql.catalog.iceberg.type=rest
+        --conf spark.sql.catalog.iceberg.uri=http://iceberg-rest:8181
+        --conf spark.sql.catalog.iceberg.io-impl=org.apache.iceberg.aws.s3.S3FileIO
+        --conf spark.sql.catalog.iceberg.s3.endpoint=http://seaweedfs:8333
+        --conf spark.sql.catalog.iceberg.s3.path-style-access=true
+        --conf spark.sql.catalog.iceberg.s3.access-key-id=admin
+        --conf spark.sql.catalog.iceberg.s3.secret-access-key=password
+        --conf spark.sql.catalog.iceberg.client.region=us-east-1
+        --conf spark.hadoop.fs.s3.impl=org.apache.hadoop.fs.s3a.S3AFileSystem
+        --conf spark.hadoop.fs.s3a.endpoint=http://seaweedfs:8333
+        --conf spark.hadoop.fs.s3a.endpoint.region=us-east-1
+        --conf spark.hadoop.fs.s3a.path.style.access=true
+        --conf spark.hadoop.fs.s3a.connection.ssl.enabled=false
+        --conf spark.hadoop.fs.s3a.access.key=admin
+        --conf spark.hadoop.fs.s3a.secret.key=password
+        --conf spark.sql.defaultCatalog=iceberg
         --conf spark.sql.catalogImplementation=hive
         --conf spark.sql.warehouse.dir=/warehouse/hive
         --conf spark.hadoop.javax.jdo.option.ConnectionURL=jdbc:postgresql://postgres:5432/hive_metastore
@@ -157,6 +197,20 @@ services:
       - --IdentityProvider.token=
       - --ServerApp.root_dir=/home/jovyan/work
 
+  duckdb-server:
+    build:
+      context: .
+      dockerfile: docker/duckdb-server.Dockerfile
+    hostname: duckdb-server
+    stdin_open: true
+    ports:
+      - "9494:9494"
+    depends_on:
+      iceberg-rest:
+        condition: service_healthy
+
 volumes:
+  iceberg-rest-data:
   postgres-data:
+  seaweedfs-data:
   spark-event-logs:
